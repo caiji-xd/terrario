@@ -1,4 +1,5 @@
 /build
+/.fxstudio/
 build-fx
 build-cg
 *.g3a
