@@ -68,18 +68,19 @@ int mainMenu()
 		"Officially Duck-free!",
 		"9 + 1 = 11",
 		"Hey Guys!",
-		"Totally not Terraria!"
-		"KBD2 the Notch!"
-		"caiji-xd the Jeb!"
-		"Infdev!"
+		"Totally not Terraria!",
+		"KBD2 the Notch!",
+		"caiji-xd the Jeb!",
+		"Infdev!",
 		"Farlands exsist"
 	};
-	int messageIndex = (rand() % 22) + 1;
+	int messageCount = sizeof(titleMessages) / sizeof(titleMessages[0]);
+	int messageIndex = (rand() % (messageCount - 1)) + 1;
 
 	extern font_t font_smalltext;
 
 #ifdef DEBUGMODE
-	message_index = 0;
+	messageIndex = 0;
 #endif
 
 	timer = timer_configure(TIMER_ANY, (1000 / 30) * 1000, GINT_CALL(&frameCallback, &flag));
