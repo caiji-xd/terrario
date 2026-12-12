@@ -535,6 +535,88 @@ static void testWorldgenAndSave()
 		CHECK(getWall(x, 40) == 1 + ((x + CHUNK_SIZE) % (WALLS_COUNT - 1)), "wall pattern broken after the window moved (x=%d)", x);
 }
 
+/* Exercise the save.info discriminator through the real BFile path. Old
+   files had a zero-filled version tail and must stay old after re-saving. */
+static void testTerrainVersion(void)
+{
+	printf("T-TERRAIN save.info and generator selection\n");
+	for(int old = 0; old <= 1; old++)
+	{
+		resetWorld();
+		save.worldSeed = 4242;
+		wgLoadSeed(save.worldSeed, old);
+		int gx = wgFindSpawnX(), gy = wgSurfaceY(gx);
+		CHECK(streamInit(gx, gy), "streamInit failed");
+		player.props.x = (gx - stream.originX) * 8;
+		player.props.y = (gy - stream.originY - 3) * 8;
+		saveGame();
+		int index = findFile(SAVE_FILE("save.info"));
+		CHECK(save.error == -99 && index >= 0, "save.info write failed");
+		if(index < 0) return;
+		CHECK(files[index].size == 24, "save.info length changed");
+		CHECK(files[index].data[15] == !old, "wrong terrain tag");
+		wgLoadSeed(7, !old);
+		loadSave();
+		CHECK(save.error == -99, "load failed: %d", save.error);
+		finishLoad();
+		CHECK(wgIsLegacy() == old && wgGetSeed() == 4242, "world generator not restored");
+		CHECK(wgFindSpawnX() == (old ? 608 : 0), "wrong terrain at spawn");
+		saveGame();
+		index = findFile(SAVE_FILE("save.info"));
+		CHECK(index >= 0 && files[index].data[15] == !old, "terrain changed on re-save");
+		if(index < 0) return;
+		files[index].data[15] = 2;
+		loadSave();
+		CHECK(save.error == -5, "unknown terrain tag accepted");
+	}
+}
+
+static void testTerrain(void)
+{
+	printf("T-TERRAIN spawn, biomes and distant chunks\n");
+	uint8_t tiles[CHUNK_SIZE * CHUNK_SIZE], walls[sizeof(tiles) / 2];
+	for(unsigned s = 0; s < 64; s++)
+	{
+		wgSetSeed(s * 2654435761u);
+		int gy = wgSurfaceY(0);
+		CHECK(wgFindSpawnX() == 0 && gy < SEA_LEVEL && wgBiome(0) == BIOME_FOREST, "bad spawn seed %u", s);
+		for(int cx = -1; cx <= 0; cx++)
+		{
+			wgGenerateChunk(cx, -1, tiles, CHUNK_SIZE, walls, CHUNK_SIZE);
+			for(int x = -5; x <= 5; x++)
+			{
+				if((x < 0) != (cx < 0)) continue;
+				int p = (gy + CHUNK_SIZE) * CHUNK_SIZE + x - cx * CHUNK_SIZE;
+				CHECK(tiles[p] == TILE_GRASS, "missing spawn floor at %d", x);
+				for(int y = 1; y <= 4; y++) CHECK(tiles[p-y*CHUNK_SIZE] == TILE_NOTHING, "blocked spawn");
+			}
+		}
+		int desert = 0, jungle = 0, sea = 0, jump = 0;
+		int prev = wgSurfaceY(-960);
+		for(int x = -960; x <= 960; x++)
+		{
+			int b = wgBiome(x), y = wgSurfaceY(x);
+			if(b == BIOME_DESERT) desert = x;
+			if(b == BIOME_JUNGLE) jungle = x;
+			if(b == BIOME_OCEAN) sea |= x < 0 ? 1 : 2;
+			if(abs(y - prev) > jump) jump = abs(y - prev);
+			prev = y;
+		}
+		CHECK(desert * jungle < 0 && sea == 3, "missing biome belt: seed %u", s);
+		CHECK(jump <= 4, "surface discontinuity %d: seed %u", jump, s);
+		int cx = (s & 1) ? -WORLD_LIMIT_X / CHUNK_SIZE : WORLD_LIMIT_X / CHUNK_SIZE - 1;
+		int cy = s % 3 ? (int)(s % 9) - 4 : WORLD_LIMIT_Y / CHUNK_SIZE - 1;
+		wgGenerateChunk(cx, cy, tiles, CHUNK_SIZE, walls, CHUNK_SIZE);
+		wgGenerateChunk(0, 0, (uint8_t *)world.tiles, WINDOW_WIDTH, world.walls, WINDOW_WIDTH);
+		wgGenerateChunk(cx, cy, (uint8_t *)world.tiles, WINDOW_WIDTH, world.walls, WINDOW_WIDTH);
+		for(int y = 0; y < CHUNK_SIZE; y++)
+		{
+			CHECK(!memcmp(tiles + y*CHUNK_SIZE, world.tiles + y*WINDOW_WIDTH, CHUNK_SIZE), "tile stride/order mismatch");
+			CHECK(!memcmp(walls + y*CHUNK_SIZE/2, world.walls + y*WINDOW_WIDTH/2, CHUNK_SIZE/2), "wall stride/order mismatch");
+		}
+	}
+}
+
 static void testRecipes()
 {
 	extern const struct Recipe recipes[];
@@ -590,6 +672,8 @@ int main()
 	testSpawning();
 	testRecipes();
 	testWorldgenAndSave();
+	testTerrain();
+	testTerrainVersion();
 
 	printf("\n%d checks, %d failures\n", checks, failures);
 	return failures != 0;

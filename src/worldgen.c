@@ -1,7 +1,8 @@
 /*
 ----- WORLDGEN -----
 
-Minecraft-style infinite world generation. See worldgen.h for an overview.
+Streaming world generation. Keep the original climate/noise path for old
+saves: only player-modified chunks exist on disk. See worldgen.h.
 
 Everything here is integer/fixed point: the FX build uses -m3 (no FPU), so
 float maths would be emulated and far too slow to generate chunks while the
@@ -47,7 +48,11 @@ enum Salts {
 
 static uint32_t worldSeed;
 
-void wgSetSeed(uint32_t seed) { worldSeed = seed; }
+static bool legacy;
+
+void wgLoadSeed(uint32_t seed, bool oldTerrain) { worldSeed = seed; legacy = oldTerrain; }
+void wgSetSeed(uint32_t seed) { wgLoadSeed(seed, false); }
+bool wgIsLegacy(void) { return legacy; }
 uint32_t wgGetSeed(void) { return worldSeed; }
 
 //---
@@ -412,8 +417,85 @@ static void evalColumn(int32_t gx, int *surf, int *biome, Climate *cl)
 	*biome = pickBiome(cl, h);
 }
 
+// Continents meet at shared basins. Each feature has its own random stream.
+enum TerrainSalts {
+	LAND = 0x8200, COAST, RIDGE, RELIEF, KNOT, SLOPE, LEDGE, ROCK, POCKET,
+	THICKET, ROOTS, MOUTH, SHAFT, ROOM, PASSAGE, ISLAND, CLOUD, LODE
+};
+
+#define HALF_LAND 768
+#define LAND_WIDTH (2 * HALF_LAND)
+#define CLEARING 6
+
+/* Between two jittered knots, follow a flat run and a biased up/down run
+   as in generateWorld's slope modes. Random access costs two knots rather
+   than replaying a walk from the beginning of the world. */
+static int knotX(int k)
+{
+	return k * 32 + (int)(hash1(k, KNOT) & 15) - 7;
+}
+
+static int inlandY(int x)
+{
+	int k = (x + 7) >> 5;
+	if(knotX(k) > x) k--;
+	int left = knotX(k), width = knotX(k + 1) - left;
+	uint32_t h = hash1(k, SLOPE);
+	int a = hash1(k, RELIEF) & 15, b = hash1(k + 1, RELIEF) & 15;
+	int run = imax(iabs(b - a), width - (int)(h & 15));
+	int start = ((h >> 8) & 255) * (width - run) >> 8;
+	int t = imin(run, imax(0, x - left - start));
+	int hill = imax(0, vnoise1(x, 6, RIDGE) - 2750) >> 6;
+	int y = -12 - (a * (run - t) + b * t + run / 2) / run;
+	y += (vnoise1(x, 2, LEDGE) >> 11) - hill;
+	if(iabs(x) < 40)
+	{
+		int spawn = -17 - (int)(hash1(0, LAND) & 3);
+		y = spawn + (y - spawn) * imax(0, iabs(x) - CLEARING) / (40 - CLEARING);
+	}
+	return y;
+}
+
+static int jungleCenter(int region)
+{
+	return 305 + (int)((hash1(region, LAND) >> 8) & 127);
+}
+
+static int landColumn(int x, int *biome)
+{
+	int region = floorDiv(x + HALF_LAND, LAND_WIDTH);
+	int dx = x - region * LAND_WIDTH;
+	int shore = region + (dx >= 0);
+	uint32_t sea = hash1(shore, COAST);
+	int dist = iabs(x - (shore * LAND_WIDTH - HALF_LAND + (int)(sea & 127) - 64));
+	int beach = 86 + (int)((sea >> 8) & 31);
+	if(dist < beach)
+	{
+		int y = imin(12 + (int)((sea >> 16) & 7), (beach - dist) / 3 - 6);
+		if(biome) *biome = y > 0 ? BIOME_OCEAN : BIOME_BEACH;
+		return y;
+	}
+	int y = inlandY(x);
+	if(dist < beach + 64) y = -6 + (((y + 6) * (dist - beach)) >> 6);
+	if(biome)
+	{
+		uint32_t h = hash1(region, LAND);
+		int side = (h & 1) ? dx : -dx;
+		int jungle = jungleCenter(region);
+		int desert = 216 + (int)((h >> 16) & 127);
+		if(iabs(side - jungle) < 108) *biome = BIOME_JUNGLE;
+		else if(iabs(side + desert) < 79) *biome = BIOME_DESERT;
+		else if(iabs(dx) < 64) *biome = BIOME_FOREST;
+		else if(side >= jungle + 108 && side < jungle + 163) *biome = BIOME_SWAMP;
+		else if(y < -30) *biome = BIOME_MOUNTAINS;
+		else *biome = vnoise1(x, 6, THICKET) < 1450 ? BIOME_PLAINS : BIOME_FOREST;
+	}
+	return y;
+}
+
 int wgSurfaceY(int gx)
 {
+	if(!legacy) return landColumn(gx, NULL);
 	Climate cl;
 	int surf, biome;
 
@@ -423,6 +505,12 @@ int wgSurfaceY(int gx)
 
 int wgBiome(int gx)
 {
+	if(!legacy)
+	{
+		int biome;
+		landColumn(gx, &biome);
+		return biome;
+	}
 	Climate cl;
 	int surf, biome;
 
@@ -452,13 +540,14 @@ enum ColumnFlags {
 	COL_STONE_TOP = 1,
 	COL_GRASS = 2,		// Surface tile is grass/jungle grass
 	COL_DRY = 4,		// Surface is above sea level
-	COL_TALL_TREES = 8	// Forest variant with towering trees (high weirdness)
+	COL_TALL_TREES = 8,
+	COL_MOUTH = 16
 };
 
 typedef struct {
 	int16_t surf;
 	int16_t protectY;	// No caves above this row (keeps water from draining)
-	int16_t jungle;		// Underground jungle strength, Q11
+	int16_t jungle;		// Distance inside the jungle belt (legacy: Q11 strength)
 	uint8_t biome;
 	uint8_t flags;
 	uint8_t dirtDepth;
@@ -471,7 +560,6 @@ static WG_SCRATCH Column cols[NUM_COLS];
 /* Noise cave fields sampled every 4 tiles, see caveFields() */
 #define NUM_FIELDS 6
 #define GRID (CS / 4 + 1)
-static WG_SCRATCH int16_t grid[NUM_FIELDS][GRID][GRID];
 
 enum PieceTypes {
 	PIECE_ROOM,
@@ -495,7 +583,13 @@ typedef struct {
 } Piece;
 
 #define MAX_PIECES 40
-static WG_SCRATCH Piece pieces[MAX_PIECES];
+/* Fields are fully consumed before structures, on both generation paths. */
+static WG_SCRATCH union {
+	int16_t fields[NUM_FIELDS][GRID][GRID];
+	Piece rooms[MAX_PIECES];
+} scratch;
+#define grid scratch.fields
+#define pieces scratch.rooms
 static int numPieces;
 
 typedef struct { int32_t x0, x1; } Span;
@@ -772,6 +866,104 @@ static void carveWorms(int cx, int cy)
 	}
 }
 
+/* Each 128-column belt gets a dry approach to a cave. These start on the
+   surface, so their source is a column, never the current chunk row. */
+static int entrance(int belt)
+{
+	int x = belt * 128 + 40 + (int)(hash1(belt, MOUTH) % 48);
+	for(int dx = -4; dx <= 4; dx += 4)
+	{
+		int b = wgBiome(x + dx);
+		if(b == BIOME_OCEAN || b == BIOME_BEACH || b == BIOME_DESERT) return INT32_MIN;
+	}
+	return x;
+}
+
+/* Stamp an irregular ellipse, clipped before visiting tiles. No RNG is
+   consumed while stamping: an adjacent chunk must replay the same path. */
+static void hollow(int x, int y, int rx, int ry, bool mouth)
+{
+	int x0 = imax(x - rx, chunkX0), x1 = imin(x + rx, chunkX0 + CS - 1);
+	int y0 = imax(y - ry, chunkY0), y1 = imin(y + ry, chunkY0 + CS - 1);
+	if(x0 > x1 || y0 > y1) return;
+	for(int gx = x0; gx <= x1; gx++)
+	{
+		Column *c = colAt(gx);
+		int roof = mouth && (c->flags & COL_MOUTH) ? 0 : 4;
+		int top = imax(c->protectY, c->surf + imax(roof, sandRoof(c)));
+		int dx = gx - x;
+		for(int gy = imax(top, y0); gy <= y1; gy++)
+		{
+			int dy = gy - y;
+			int d = dx * dx * ry * ry + dy * dy * rx * rx;
+			if(d <= rx * rx * ry * ry + (int)(hash2(gx, gy, ROOM) & 7))
+				setT(gx, gy, TILE_NOTHING);
+		}
+	}
+}
+
+/* One-way drop with a widening throat, switchbacks and a chamber at
+   the end. Max horizontal travel: 56 steps + 7 tiles of brush. */
+static void cutEntrances(void)
+{
+	if(chunkY0 > 64) return;
+	for(int k = floorDiv(chunkX0 - 64, 128); k <= floorDiv(chunkX0 + CS - 1 + 64, 128); k++)
+	{
+		int x = entrance(k);
+		if(x == INT32_MIN || x < chunkX0 - 64 || x >= chunkX0 + CS + 64) continue;
+		int y = wgSurfaceY(x);
+		Rng r = rngAt(k, 0, SHAFT);
+		int dir = rngInt(&r, 2) ? 1 : -1;
+		int n = rngRange(&r, 35, 56);
+		for(int s = 0; s < n; s++)
+		{
+			hollow(x, y, s < 5 ? 3 : 2, 2, s < 8);
+			if(s > 5 && rngInt(&r, 9) == 0) dir = -dir;
+			if(s > 2 && rngInt(&r, 4)) x += dir;
+			if(s < 5 || rngInt(&r, 4)) y++;
+			if(s == n / 2) hollow(x, y, 5, 3, false);
+		}
+		hollow(x, y, 7, 4, false);
+	}
+}
+
+/* Caverer-style nodes with diverging, meandering arms. 44 unit steps
+   and an 8-tile room fit inside the two-chunk replay halo. */
+static void cutCaverns(int cx, int cy)
+{
+	for(int j = cy - 2; j <= cy + 2; j++)
+	for(int i = cx - 2; i <= cx + 2; i++)
+	{
+		Rng r = rngAt(i, j, PASSAGE);
+		if(rngInt(&r, 100) >= 59) continue;
+		int x = i * CS + rngInt(&r, CS), y = j * CS + rngInt(&r, CS);
+		if(x < chunkX0 - 52 || x >= chunkX0 + CS + 52 || y < chunkY0 - 52 || y >= chunkY0 + CS + 52) continue;
+		if(y < 32 && y < wgSurfaceY(x) + 13) continue;
+		bool deep = y > 32;
+		int radius = rngRange(&r, 4, deep ? 8 : 6);
+		hollow(x, y, radius, radius - 2, false);
+		int arms = deep ? rngRange(&r, 2, 4) : 2;
+		int angle = rngInt(&r, 128);
+		for(int a = 0; a < arms; a++)
+		{
+			int heading = angle + 128 * (a & 1) + 64 * (a >> 1);
+			int px = x * 256, py = y * 256;
+			int len = rngRange(&r, 19, 44);
+			int turn = 0;
+			for(int s = 0; s < len; s++)
+			{
+				if(!(s & 3)) turn = rngRange(&r, -6, 6);
+				heading += turn;
+				px += COS8(heading);
+				py += SIN8(heading);
+				int width = s + 4 >= len ? 1 : 2;
+				hollow(px >> 8, py >> 8, width, width, false);
+			}
+			if(rngInt(&r, 3) == 0) hollow(px >> 8, py >> 8, 5, 3, false);
+		}
+	}
+}
+
 //---
 // Lakes
 //---
@@ -789,6 +981,12 @@ static bool lakeAt(int scx, Lake *lake)
 	lake->depth = rngRange(&r, 2, 5);
 	biome = wgBiome(lake->x);
 	if(biome == BIOME_OCEAN || biome == BIOME_BEACH || biome == BIOME_MOUNTAINS) return false;
+	if(!legacy)
+	{
+		int x = entrance(floorDiv(lake->x, 128));
+		if(iabs(lake->x) <= lake->rad + CLEARING + 2) return false;
+		if(x != INT32_MIN && iabs(lake->x - x) <= lake->rad + 7) return false;
+	}
 	if(biome == BIOME_DESERT && rngInt(&r, 3) != 0) return false;
 
 	sL = wgSurfaceY(lake->x - lake->rad);
@@ -797,6 +995,11 @@ static bool lakeAt(int scx, Lake *lake)
 	lake->level = imax(sL, sR);
 	if(lake->level >= SEA_LEVEL - 1) return false;
 	if(sC < lake->level - 4) return false;
+	if(!legacy)
+	{
+		for(int x = lake->x - lake->rad; x <= lake->x + lake->rad; x++)
+			if(iabs(wgSurfaceY(x) - lake->level) > 2) return false;
+	}
 	return true;
 }
 
@@ -825,6 +1028,8 @@ static void drawLakes(int cx)
 				}
 				continue;
 			}
+			if(!legacy)
+				for(int y = colAt(gx)->surf; y < lake.level; y++) put(gx, y, TILE_NOTHING);
 			bottom = lake.level + lake.depth - lake.depth * dx * dx / (lake.rad * lake.rad);
 			for(int32_t gy = lake.level; gy < bottom; gy++) put(gx, gy, TILE_WATER);
 //			Floor, thick enough that the steep rim can't leak sideways into caves
@@ -1016,18 +1221,18 @@ static void buildCabin(int32_t sx, int32_t sy, Rng *r)
 		if(room > 0)
 		{
 			p->flags |= PF_PLATFORM;
-			p->b = rngRange(r, x + 1, x + width - 5);
+			p->b = rngRange(r, 1, width - 5) + (legacy ? x : 0);
 			p->c = rngRange(r, 2, 4);
 		}
 		if(room == chestRoom)
 		{
 			p->flags |= PF_CHEST;
-			p->a = rngRange(r, x + 1, x + width - 3);
+			p->a = rngRange(r, 1, width - 3) + (legacy ? x : 0);
 		}
 		else if(rngInt(r, 2))
 		{
 			p->flags |= PF_POT;
-			p->a = rngRange(r, x + 1, x + width - 3);
+			p->a = rngRange(r, 1, width - 3) + (legacy ? x : 0);
 		}
 		y += 6;
 		x += rngRange(r, -(width - 4), width - 4);
@@ -1050,7 +1255,8 @@ static void drawCabin(const Piece *p)
 	}
 	if(p->flags & PF_PLATFORM)
 	{
-		for(int32_t x = p->b; x < p->b + p->c; x++) put(x, p->y0, TILE_PLATFORM);
+		int start = legacy ? p->b : p->x0 + p->b;
+		for(int32_t x = start; x < start + p->c; x++) put(x, p->y0, TILE_PLATFORM);
 	}
 	for(int32_t y = p->y0 + 2; y <= p->y0 + 4; y++) put(doorX, y, TILE_DOOR_C);
 //	Underground Cabins are backed by Planked Walls (Terraria wiki, Planked Wall)
@@ -1060,8 +1266,9 @@ static void drawCabin(const Piece *p)
 	{
 		uint8_t l = (p->flags & PF_CHEST) ? TILE_CHEST_L : TILE_POT_L;
 		uint8_t rt = (p->flags & PF_CHEST) ? TILE_CHEST_R : TILE_POT_R;
-		put(p->a, p->y0 + 3, l); put(p->a + 1, p->y0 + 3, rt);
-		put(p->a, p->y0 + 4, l); put(p->a + 1, p->y0 + 4, rt);
+		int x = legacy ? p->a : p->x0 + p->a;
+		put(x, p->y0 + 3, l); put(x + 1, p->y0 + 3, rt);
+		put(x, p->y0 + 4, l); put(x + 1, p->y0 + 4, rt);
 	}
 //	Cobwebs in the top corners
 	if(hash2(p->x0, p->y0, SALT_WEB) & 1) put(p->x0 + 1, p->y0 + 1, TILE_COBWEB);
@@ -1101,7 +1308,7 @@ static bool houseAt(int rx, Piece *p)
 	return true;
 }
 
-static void drawHouse(const Piece *p)
+static void drawHouse(const Piece *p, bool floating)
 {
 	int32_t fy = p->y1;
 	int32_t left = p->x0, right = p->x1;
@@ -1115,7 +1322,7 @@ static void drawHouse(const Piece *p)
 	{
 		if(x < chunkX0 || x >= chunkX0 + CS) continue;
 //		Foundation down to the ground
-		for(int32_t y = fy + 1; y < colAt(x)->surf + 1; y++)
+		for(int32_t y = fy + 1; !floating && y < colAt(x)->surf + 1; y++)
 		{
 			if(inChunk(x, y) && !isSolid(getT(x, y))) setT(x, y, TILE_DIRT);
 		}
@@ -1158,6 +1365,32 @@ static void drawHouse(const Piece *p)
 #define CABIN_SEPARATION 1
 #define CABIN_EXTENT 48
 
+/* One sky house per belt. Clip both the roof and the underside so each
+   sky chunk can be generated independently of the ground below. */
+static void drawIslands(void)
+{
+	if(chunkY0 > -64 || chunkY0 + CS <= -120) return;
+	int region = floorDiv(chunkX0, 384);
+	uint32_t h = hash1(region, ISLAND);
+	int x = region * 384 + 64 + (int)(h & 255);
+	int y = -84 - (int)((h >> 8) % 24);
+	int radius = 17 + ((h >> 16) & 7);
+	if(x + radius < chunkX0 || x - radius >= chunkX0 + CS) return;
+	for(int dx = -radius; dx <= radius; dx++)
+	{
+		int gx = x + dx;
+		int edge = imax(0, iabs(dx) - 8);
+		int top = y + edge / 4;
+		int thick = 1 + 8 * (radius * radius - dx * dx) / (radius * radius)
+			+ (vnoise1(gx, 2, CLOUD) >> 10);
+		put(gx, top, TILE_GRASS);
+		for(int k = 1; k < thick; k++) put(gx, top + k, k < 4 ? TILE_DIRT : TILE_STONE);
+		if(edge && (hash1(gx, CLOUD) & 3) == 0) put(gx, top - 1, TILE_PLANT);
+	}
+	Piece house = {x-7, y-6, x+7, y, 0, 0, 0, PIECE_HOUSE, PF_CHEST};
+	drawHouse(&house, true);
+}
+
 static void drawStructures(void)
 {
 	int32_t x1 = chunkX0 + CS - 1, y1 = chunkY0 + CS - 1;
@@ -1172,9 +1405,10 @@ static void drawStructures(void)
 		for(int rx = floorDiv(chunkX0 - CABIN_EXTENT, regW); rx <= floorDiv(x1 + CABIN_EXTENT, regW); rx++)
 		{
 			structureStart(rx, ry, CABIN_SPACING, CABIN_SEPARATION, SALT_CABIN, &sx, &sy, &r);
-			if(rngInt(&r, 100) >= 50) continue;
+			if(rngInt(&r, 100) >= (legacy ? 50 : 80)) continue;
 			if(iabs(sx - chunkX0) > CABIN_EXTENT + CS || iabs(sy - chunkY0) > CABIN_EXTENT + CS) continue;
 			if(sy < wgSurfaceY(sx) + 25) continue;
+			if(!legacy && sy < 27) continue;
 			buildCabin(sx, sy, &r);
 			for(int i = 0; i < numPieces; i++)
 			{
@@ -1182,6 +1416,8 @@ static void drawStructures(void)
 			}
 		}
 	}
+
+	if(!legacy) return; // New worlds have buried cabins and sky houses instead.
 
 //	Mineshafts
 	regW = MINE_SPACING * CS;
@@ -1217,7 +1453,7 @@ static void drawStructures(void)
 		if(wet) continue;
 		if(numHouseSpans < MAX_SPANS) houseSpans[numHouseSpans++] = (Span){house.x0 - 2, house.x1 + 2};
 		if(house.y1 + 8 < chunkY0 || house.y0 - 4 > y1) continue;
-		drawHouse(&house);
+		drawHouse(&house, false);
 	}
 }
 
@@ -1479,7 +1715,7 @@ static int treeHeight(int32_t gx, const Column *col)
 		default: return 0;
 	}
 	if((int)((h >> 8) % 100) >= density) return 0;
-	if(!grassyGround(col)) return 0;
+	if(!grassyGround(col) || (!legacy && iabs(gx) <= CLEARING + 1)) return 0;
 	if(inSpans(lakeSpans, numLakeSpans, gx) || inSpans(houseSpans, numHouseSpans, gx)) return 0;
 
 	switch(col->biome)
@@ -1554,6 +1790,7 @@ static void drawVegetation(void)
 		int32_t gy = col->surf - 1;
 		uint32_t h;
 
+		if(!legacy && iabs(gx) <= CLEARING) continue;
 		if(!grassyGround(col) || !inChunk(gx, gy) || getT(gx, gy) != TILE_NOTHING) continue;
 		if(inSpans(lakeSpans, numLakeSpans, gx) || inSpans(houseSpans, numHouseSpans, gx)) continue;
 		h = hash1(gx, SALT_PLANT);
@@ -1584,7 +1821,7 @@ static void drawVegetation(void)
 // Chunk generation
 //---
 
-static void buildColumns(void)
+static void buildLegacyColumns(void)
 {
 	Climate cl;
 	int surf, biome;
@@ -1641,6 +1878,36 @@ static void buildColumns(void)
 	}
 }
 
+static void buildColumns(void)
+{
+	if(legacy) { buildLegacyColumns(); return; }
+	int mouth = entrance(floorDiv(chunkX0, 128));
+	int region = floorDiv(chunkX0 + HALF_LAND, LAND_WIDTH);
+	int centre = region * LAND_WIDTH + ((hash1(region, LAND) & 1) ? 1 : -1) * jungleCenter(region);
+	for(int i = 0; i < NUM_COLS; i++)
+	{
+		int x = chunkX0 + i - COL_MARGIN, biome;
+		Column *c = &cols[i];
+		c->surf = landColumn(x, &biome);
+		c->jungle = 108 - iabs(x - centre);
+		c->biome = biome;
+		c->flags = c->surf <= SEA_LEVEL ? COL_DRY : 0;
+		if(biome == BIOME_FOREST && vnoise1(x, 5, THICKET + 100) > 3100)
+			c->flags |= COL_TALL_TREES;
+		if(biome != BIOME_BEACH && biome != BIOME_DESERT && biome != BIOME_OCEAN)
+			c->flags |= COL_GRASS;
+		if(mouth != INT32_MIN && iabs(x - mouth) <= 3)
+		{
+			c->flags &= ~COL_GRASS;
+			c->flags |= COL_MOUTH;
+		}
+		/* Rock has its own datum; steep hills contain more soil. */
+		int rockY = 4 + (vnoise1(x, 5, ROCK) >> 8) + (vnoise1(x, 3, ROCK+1) >> 10);
+		c->dirtDepth = biome == BIOME_DESERT ? 10 : imax(8, rockY - c->surf);
+		c->protectY = iabs(x) <= CLEARING ? c->surf + 10 : INT16_MIN;
+	}
+}
+
 static uint8_t surfaceTile(const Column *col, int32_t gx, int32_t gy)
 {
 	int d = gy - col->surf;
@@ -1683,6 +1950,7 @@ static uint8_t surfaceTile(const Column *col, int32_t gx, int32_t gy)
 			break;
 
 		case BIOME_MOUNTAINS:
+			if(!legacy) return d == 0 ? TILE_GRASS : (d < 5 ? TILE_DIRT : TILE_STONE);
 			if(col->flags & COL_STONE_TOP) break;
 			if(d == 0) return TILE_GRASS;
 			if(d < 3) return TILE_DIRT;
@@ -1738,6 +2006,75 @@ static uint8_t naturalWall(const Column *col, int d, uint8_t tile, bool undergro
 	}
 }
 
+/* Coarse fields only choose material. Open space is always carved by
+   runners, leaving the original natural wall behind. */
+static void drawStrata(void)
+{
+	for(int j = 0; j < GRID; j++)
+	for(int i = 0; i < GRID; i++)
+	{
+		int x = chunkX0 + 4*i, y = chunkY0 + 4*j;
+		grid[0][j][i] = pnoise2(x, y*2, 4, POCKET);
+		grid[1][j][i] = pnoise2(x, y, 5, ROOTS);
+	}
+	for(int x = 0; x < CS; x++)
+	{
+		int gx = chunkX0 + x;
+		Column *c = colAt(gx);
+		for(int y = imax(0, c->surf - chunkY0); y < CS; y++)
+		{
+			int gy = chunkY0 + y, d = gy - c->surf;
+			int i = x >> 2, j = y >> 2, f[2];
+			for(int k = 0; k < 2; k++)
+				f[k] = lerpCell(grid[k][j][i], grid[k][j][i+1], grid[k][j+1][i], grid[k][j+1][i+1], x&3, y&3);
+			uint8_t t = getT(gx, gy);
+			/* Widen and erode the root mass, then taper it with depth. */
+			int roots = c->jungle + (f[1] >> 6) + imin(14, d / 2) - 2 * imax(0, gy - 81);
+			bool jungle = d >= 6 && roots > 0 && gy < 134 + (f[0] >> 6);
+			if(jungle) t = f[0] > 1700 ? TILE_STONE : TILE_MUD;
+			else if(d >= 3 && t == TILE_DIRT && f[0] > 1000) t = TILE_STONE;
+			else if(d >= 5 && t == TILE_STONE && f[0] < (gy < 40 ? -950 : -1750)) t = TILE_DIRT;
+			setT(gx, gy, t);
+			setW(gx, gy, naturalWall(c, d, t, jungle, f[1]));
+		}
+	}
+}
+
+/* Compact tapering TileRunner-like veins. Maximum reach is 9 tiles; each
+   attempt has its own seed so rejected origins never shift later veins. */
+static void drawLodes(int cx, int cy)
+{
+	for(int j = cy - 1; j <= cy + 1; j++)
+	for(int i = cx - 1; i <= cx + 1; i++)
+	for(int k = 0; k < 6; k++)
+	{
+		Rng r = rngAt(i, j, LODE + k);
+		int x = i * CS + rngInt(&r, CS), y = j * CS + rngInt(&r, CS);
+		if(x < chunkX0 - 9 || x >= chunkX0 + CS + 9 || y < chunkY0 - 9 || y >= chunkY0 + CS + 9) continue;
+		int kind = rngInt(&r, 10);
+		uint8_t ore = y < 20 && kind >= 8 ? TILE_CLAY :
+			kind < (y < 10 ? 1 : y < 60 ? 4 : 6) ? TILE_IRON_ORE :
+			(kind & 1) ? TILE_TIN_ORE : TILE_COPPER_ORE;
+		int len = rngRange(&r, 3, 7), dir = rngInt(&r, 2) ? 1 : -1;
+		for(int step = 0; step < len; step++)
+		{
+			int radius = (step == 1 && len >= 5) ? 2 : (step + 1 < len);
+			for(int dx = -radius; dx <= radius; dx++)
+			for(int dy = -radius; dy <= radius; dy++)
+			{
+				int gx = x + dx, gy = y + dy;
+				if(!inChunk(gx, gy) || iabs(dx) + iabs(dy) > radius) continue;
+				if((dx || dy) && (hash2(gx, gy, LODE + 7) & 3) == 0) continue;
+				if(gy < colAt(gx)->surf + 4) continue;
+				uint8_t t = getT(gx, gy);
+				if(t == TILE_STONE || t == TILE_DIRT || t == TILE_MUD) setT(gx, gy, ore);
+			}
+			x += dir * rngInt(&r, 2);
+			y += rngRange(&r, -1, 1);
+		}
+	}
+}
+
 void wgGenerateChunk(int cx, int cy, uint8_t *out, int stride, uint8_t *walls, int wStride)
 {
 	int32_t minSurf = INT32_MAX;
@@ -1765,14 +2102,20 @@ void wgGenerateChunk(int cx, int cy, uint8_t *out, int stride, uint8_t *walls, i
 		}
 	}
 
-//	Sky: nothing reaches this high
+//	Islands are independent of the ground and its vegetation cutoff.
+	if(!legacy) drawIslands();
 	if(chunkY0 + CS - 1 < minSurf - 26) return;
 
 	underground = chunkY0 + CS - 1 >= minSurf;
 
-//	4. Noise caves and underground jungle, using a 4x4 grid like Minecraft's
-//	noise cells
-	if(underground)
+//	4. Natural walls, underground jungle and cave carving
+	if(underground && !legacy)
+	{
+		drawStrata();
+		cutEntrances();
+		cutCaverns(cx, cy);
+	}
+	else if(underground)
 	{
 		for(int j = 0; j < GRID; j++)
 		{
@@ -1827,9 +2170,13 @@ void wgGenerateChunk(int cx, int cy, uint8_t *out, int stride, uint8_t *walls, i
 
 	if(underground)
 	{
-//		8. Dirt seams and ores
-		drawDirtBands();
-		drawOres(cx, cy);
+//		Mineral deposits
+		if(legacy)
+		{
+			drawDirtBands();
+			drawOres(cx, cy);
+		}
+		else drawLodes(cx, cy);
 //		9. Underground decoration
 		drawUndergroundDecoration();
 	}
@@ -1840,6 +2187,7 @@ void wgGenerateChunk(int cx, int cy, uint8_t *out, int stride, uint8_t *walls, i
 
 int wgFindSpawnX(void)
 {
+	if(!legacy) return 0;
 	for(int i = 0; i < 8192; i++)
 	{
 		int gx = (i & 1) ? -(i >> 1) * 4 : (i >> 1) * 4;

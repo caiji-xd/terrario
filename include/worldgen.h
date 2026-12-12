@@ -3,7 +3,7 @@
 /*
 ----- WORLDGEN -----
 
-Infinite, deterministic world generation in the style of Minecraft (1.18+).
+Infinite, deterministic world generation for a small sliding window.
 
 The world is an endless grid of CHUNK_SIZE x CHUNK_SIZE chunks. Every chunk is
 a pure function of (world seed, chunk coordinates): generating the same chunk
@@ -13,20 +13,10 @@ structures, ore veins) is "pulled": while generating a chunk, the generator
 replays every nearby feature origin and draws only the part that falls inside
 the chunk.
 
-Pipeline for one chunk (mirrors Minecraft's generation steps):
- 1. Climate:    1D multi-noise (continentalness, erosion, weirdness,
-                temperature, humidity) -> biome by nearest parameter box.
- 2. Terrain:    height from continentalness/erosion/peaks splines + detail,
-                rivers where the river noise crosses zero.
- 3. Surface:    per-biome surface rules (grass/dirt, sand, mud, stone...).
- 4. Caves:      noise caves (cheese, spaghetti, noodle), sampled on a coarse
-                4x4 grid and interpolated, then legacy "worm" carvers.
- 5. Lakes:      surface lakes, sealed so they can't drain into caves.
- 6. Structures: mineshafts, buried cabins, surface houses, placed on a
-                random spread grid (spacing/separation) like Minecraft.
- 7. Ores:       vein features with height distributions.
- 8. Decoration: gems, cobwebs, pots, life crystals, underground jungle.
- 9. Vegetation: trees, cacti, plants, mushrooms, vines.
+New worlds use jittered slopes, independent soil/rock layers, coast basins,
+forest clearings and paired desert/jungle belts. Bounded runners cut cave
+networks and deposit ore. Sky houses, ponds, cabins and vegetation are
+replayed from nearby origins. Older saves retain their original generator.
 
 Coordinates are global tile coordinates. Y grows downwards; SEA_LEVEL is the
 first row of sea water.
@@ -65,7 +55,9 @@ enum WorldgenLoot {
 /* wgSetSeed
 Sets the world seed used by every other function.
 */
-void wgSetSeed(uint32_t seed);
+void wgSetSeed(uint32_t seed);  // New world
+void wgLoadSeed(uint32_t seed, bool oldTerrain);
+bool wgIsLegacy(void);
 
 uint32_t wgGetSeed(void);
 
@@ -87,7 +79,7 @@ Returns a printable name for a biome ID.
 const char *wgBiomeName(int biome);
 
 /* wgFindSpawnX
-Searches outwards from x = 0 for a dry, grassy column to spawn the player on.
+Returns the central forest clearing (searches for dry ground on old maps).
 */
 int wgFindSpawnX(void);
 

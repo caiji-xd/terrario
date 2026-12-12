@@ -19,10 +19,16 @@
 #define MAX_NPC_RECORDS (MAX_HOUSE_MARKERS + MAX_NPCS)
 
 struct SaveInfo {
-	char version[VERSION_BUFFER_SIZE];
+	/* The old writer zero-filled this final byte. Keep offsets and file
+	   size identical, including when an old world is saved again. */
+	char version[VERSION_BUFFER_SIZE - 1];
+	uint8_t terrain;
 	int32_t time;
 	uint32_t worldSeed;
 };
+
+_Static_assert(sizeof(VERSION) <= VERSION_BUFFER_SIZE - 1, "reserve a terrain byte");
+_Static_assert(sizeof(struct SaveInfo) == VERSION_BUFFER_SIZE + 8, "save.info layout changed");
 
 /* All positions are global pixel coordinates */
 struct PlayerSave {
@@ -292,6 +298,7 @@ void saveGame()
 
 	memset(&info, 0, sizeof(info));
 	strncpy(info.version, VERSION, VERSION_BUFFER_SIZE - 1);
+	info.terrain = wgIsLegacy() ? 0 : 1;
 	info.time = save.timeTicks;
 	info.worldSeed = save.worldSeed;
 	if(!writeWholeFile(SAVE_FILE("save.info"), &info, sizeof(info))) save.error = -2;
@@ -351,7 +358,7 @@ void loadSave()
 		save.error = -2;
 		return;
 	}
-	if(strncmp(info.version, VERSION, VERSION_BUFFER_SIZE) != 0)
+	if(info.terrain > 1 || strncmp(info.version, VERSION, sizeof(info.version)) != 0)
 	{
 		save.error = -5;
 		return;
@@ -364,6 +371,7 @@ void loadSave()
 
 	save.timeTicks = info.time;
 	save.worldSeed = info.worldSeed;
+	wgLoadSeed(info.worldSeed, info.terrain == 0);
 	world.timeTicks = save.timeTicks;
 
 	player.maxHealth = ps->maxHealth > 0 ? ps->maxHealth : 100;
@@ -386,8 +394,6 @@ void finishLoad()
 {
 	struct NpcRecord records[MAX_NPC_RECORDS];
 	int numRecords;
-
-	wgSetSeed(save.worldSeed);
 
 	if(!streamInit(loadedX >> 3, loadedY >> 3)) memoryErrorMenu();
 	player.props.x = loadedX - stream.originX * 8;

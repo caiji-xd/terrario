@@ -36,7 +36,9 @@ Encompasses enemy behaviours, the physics iterator, and entity updates/spawning.
 
 ### `worldgen`
 
-The infinite world generator, modelled on Minecraft 1.18+. It is a pure function of (seed, chunk): fixed-point only (the SH3/SH4 target has no usable FPU) and with no gint dependency, so it can run on a PC. Steps: multi-noise climate and biome selection, spline-shaped terrain with rivers and peaks, per-biome surface rules, noise caves (cheese/spaghetti/noodle) plus worm carvers, lakes, structures on a spread grid (mineshafts, buried cabins, surface houses), ore veins, decoration and vegetation. Features crossing chunk borders are replayed from every chunk they touch.
+The generator is a pure function of terrain revision, seed and chunk coordinates. New worlds join 1536-tile land belts at shared ocean basins. A central forest clearing separates a jungle and a desert. Jittered knots alternate flats with rising or falling runs; the rock boundary varies independently. Cave mouths descend from the surface, while underground chambers send out bounded, turning tunnels. Compact ore veins, buried cabins, sky houses, lakes and vegetation are replayed from nearby origins. All calculations are integer-only; no neighbor chunk is loaded. The material fields and structure pieces reuse one XYRAM buffer.
+
+Byte 15 of the 24-byte `save.info` (previously zero padding after the version string) selects terrain: 0 keeps the original climate/noise generator, 1 selects the new generator. Re-saving retains that choice. Chunk and chest formats are unchanged. Older binaries do not understand the tag; use this build for new worlds.
 
 Preview it on a PC with `util/wgpreview.c` (build instructions at the top of the file).
 
